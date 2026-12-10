@@ -254,6 +254,19 @@ async def test_migration_gives_existing_loads_no_stops(tmp_path, monkeypatch):
     assert (await manager.get_load(1)).stops == []
 
 
+# 8: v1.4.1, released before invoice email; 9: with invoice email (#40)
+@pytest.mark.parametrize("version", [8, 9])
+async def test_upgrading_keeps_invoice_email(tmp_path, monkeypatch, version):
+    manager = await legacy_database(tmp_path, monkeypatch, version)
+
+    await manager.init_db()
+
+    async with aiosqlite.connect(manager.db_path) as conn, conn.execute("PRAGMA table_info(loads)") as cursor:
+        assert {"invoice_emailed_at", "invoice_emailed_to"} <= {row[1] for row in await cursor.fetchall()}
+    saved = await manager.add_load(make_load())  # loads still save and read back with every column in place
+    assert (await manager.get_load(saved.id)).invoice_emailed_at is None
+
+
 async def test_add_load_stamps_created_at(db):
     saved = await db.add_load(make_load())
 
