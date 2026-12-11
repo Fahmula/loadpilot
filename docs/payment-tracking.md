@@ -1,6 +1,6 @@
 # Payment tracking: invoices out, payments back
 
-**Status:** draft, for LoadPilot 2.0. The other side already exists: Kash's API v1 (Kash #82), documented in Kash's `docs/API.md`.
+**Status:** built for LoadPilot 2.0, in `loadpilot/tracking.py`. The other side is Kash's API v1 (Kash #82), documented in Kash's `docs/API.md`. Checked end to end against Kash `main`.
 
 LoadPilot knows what each broker owes and when it should arrive. A finance app that syncs your bank can see which deposit paid which invoice. Payment tracking connects the two:
 
@@ -89,7 +89,7 @@ Only Invoiced loads are sent. A Paid load isn't sent again, so editing one later
 |---|---|
 | `open` | Nothing to show; any "to confirm" note goes away |
 | `needs_review` | Load page: "Kash found a likely payment (85). Confirm it in Kash.", with the reasons and a link to Kash. Dashboard, in Awaiting payment: "2 payments to confirm in Kash". |
-| `paid`, on an Invoiced load | Marks it Paid with `paid_at` = `payment.paid_on` and `amount_paid` = `payment.amount`, so a quick-pay fee is recorded. The timeline shows "Paid · matched by Kash (100)", or "confirmed in Kash", or "marked paid in Kash", with the reasons. For a batch it adds "paid together with INV-1033". |
+| `paid`, on an Invoiced load | Marks it Paid with `paid_at` = `payment.paid_on` and `amount_paid` = `payment.amount`, so a quick-pay fee is recorded. The load page's payment shows "Matched by Kash (100)", "Confirmed in Kash (85)" or "Marked paid in Kash", with the reasons. For a batch it adds "Paid together with INV-1033". |
 | `paid`, on a load already marked paid in LoadPilot | Keeps the payment you entered |
 | `paid` back to `open` (undone in Kash, or the account moved to other books) | If LoadPilot marked the load paid from Kash, it goes back to Invoiced. A payment you entered stays. |
 | `void`, when LoadPilot didn't void it (someone voided it in Kash) | Load page: "Kash stopped tracking this invoice (cancelled)", with **Send again**, which sends it under the next id. The load stays Invoiced. |
@@ -112,49 +112,49 @@ The load page and the brokers in Analytics show "Usually pays in 18 days". This 
 - **Finance app address** (`https://kash.example.com`) and **token** (`kash_…`), both from Kash → Settings → Connected apps. The token is stored like the AI key and the email password, and shown masked.
 - **Name**, optional, shown in LoadPilot's messages ("Kash").
 - **LoadPilot's address**, for the links back to loads. It's filled in from the address the page was opened at.
-- **Test connection** calls `GET /api/v1/me`. It answers with something like "Connected to Northwind Trucking LLC as LoadPilot. Kash marks an invoice paid on its own at a score of 90 or more with the exact amount." When `match_threshold` is `null`, it says "Kash asks you to confirm every payment." A token without the `receivables` scope is refused with a message saying so.
-- **Saving** turns tracking on and sends every Invoiced load.
-- **Last sync**, the last error, and **Sync now**.
-- **Turn off** stops syncing and keeps everything in both apps. **Disconnect** also forgets the token.
+- **Connect** (and **Save**, later) checks the address and token with `GET /api/v1/me` before saving them. A token that's refused, or that lacks the `receivables` scope, is refused with a message saying so, and nothing is saved.
+- Once connected, it turns tracking on and sends every Invoiced load. The card then shows the business ("Northwind Trucking LLC") and what Kash does with a match: "Kash marks an invoice paid on its own at a score of 90 or more with the exact amount, and asks you about the rest", or, when `match_threshold` is `null`, "Kash asks you to confirm every payment."
+- **Open invoices**, how many are **to confirm** (linked to Kash), the last sync, the last error, and **Sync now**.
+- **Track payments**, a switch: off stops syncing and keeps everything in both apps. **Disconnect** also forgets the token and what was sent.
+- Saving another address, or a token for other books, starts over: the invoices sent so far are forgotten, and the open ones are sent there.
 
 ## Running it
 
-- A background task, started at app startup, runs every 15 minutes while tracking is on. Generating an invoice, marking a load paid by hand, deleting a load and **Sync now** each start a run right away in the background. Only one run happens at a time, and no page waits on one.
+- A background task, started at app startup, runs at startup and then every 15 minutes while tracking is on. Generating an invoice, editing an invoiced load or its charges, marking a load paid or unpaid, deleting a load, and the loads API each start a run right away in the background, so no page waits on one. **Connect**, **Sync now** and **Send Again** wait for theirs, so the page shows the result. Only one run happens at a time.
 - **A run:**
-  1. Send what changed (`PUT`, `void`).
-  2. Read the changes since the saved `updated_since`.
-  3. Apply them.
-  4. Save the newest `updated_at`, when the run happened, and how it went.
+  1. Read the changes since the saved `updated_since`, following `next_cursor`, and apply them. Only this read moves `updated_since`.
+  2. Send what changed (`PUT`, `void`), and apply each answer too: Kash scores an invoice as soon as it arrives, so a `PUT` can come back already paid.
+  3. Save when the run happened, and how it went.
 
   Kash may send the last change again. Each change is applied by `external_id`, so a repeat changes nothing.
 - **Errors:**
 
   | Error | What LoadPilot does |
   |---|---|
-  | `401` | Settings says the token was refused, and runs stop until it's fixed |
-  | `429` | Waits for `Retry-After` |
-  | Network error or `5xx` | Tries again on the next run |
-  | `422 invalid_field` | Shows the error on that load, and the other loads carry on |
+  | `401` | Settings says the token was refused, and the timer stops trying. **Sync now** or saving the card tries again. |
+  | `429` | Stops this run; the next one tries again |
+  | Network error, `5xx`, or an answer that isn't the API's | Stops this run and shows the error in Settings; the next run tries again |
+  | `404`, `413` or `422` on a `PUT` | Shows the error on that load, and the other loads carry on. The next run sends it again. |
   | `409 receivable_paid` on a void | Kash had already matched it: LoadPilot reads the invoice and handles it as `paid` |
   | `409 receivable_void` on a `PUT` | Handled as a void made in Kash |
 - `httpx`, which LoadPilot already depends on, with a 10-second timeout.
 
 ## Data changes in LoadPilot
 
-**Migration 11, the `receivable_sync` table, one row per invoice sent:**
+**Migration 11, the `tracked_invoices` table, one row per invoice sent (`TrackedInvoice` in `loadpilot/models.py`):**
 
 - `load_id`: unique, and `NULL` once the load is deleted (the row stays, so the void can be retried)
 - `external_id`: unique
 - `sent`: the JSON body last sent, and `sent_at`
 - `pending_void`: a reason, or `NULL`
 - `status` and `remote_updated_at`: Kash's latest
-- `review`: the score and reasons
-- `payment`: the JSON Kash sent
+- `review`, `payment` and `void`: what Kash sent with the status
+- `voided_here`: whether LoadPilot voided it, rather than someone in Kash
 - `followed`: whether LoadPilot marked the load paid because of it
 - `ignored_payment`: the payment left behind by **Mark unpaid**
 - `error`: the last error for this invoice
 
-**Settings keys:** `tracking_url`, `tracking_token`, `tracking_name`, `tracking_self_url`, `tracking_enabled`, `tracking_since`, `tracking_last_run`, `tracking_last_error`.
+**Settings keys:** `tracking_url`, `tracking_token`, `tracking_name`, `tracking_self_url`, `tracking_enabled`, `tracking_me` (Kash's answer to `/me`), `tracking_since`, `tracking_refused`, `tracking_last_run`, `tracking_last_error`.
 
 The `loads` table doesn't change. Migration 10 (expenses) stays, as before.
 
@@ -181,19 +181,13 @@ The `loads` table doesn't change. Migration 10 (expenses) stays, as before.
 - Reading profit and loss (Kash's `reports` scope).
 - Payer names typed into LoadPilot (`payer_hints`).
 
-## Open questions
+## Settled
 
-1. **What should LoadPilot call it?** The spec calls it "Payment tracking", with an optional name ("Kash") for messages, so LoadPilot names no app. The alternative is calling it Kash throughout LoadPilot, which is simpler to read but ties the two together.
-2. **Should paid history be sent on connecting?** The spec sends only Invoiced loads. Sending the last 90 days of paid loads would let Kash link those deposits to their invoices and learn each broker's payer names sooner. The cost is a batch of receivables that LoadPilot already counts as paid.
+1. **Its name in LoadPilot** is "Payment tracking", with an optional name ("Kash") for messages, so LoadPilot names no app.
+2. **Connecting sends only Invoiced loads.** Paid loads from before aren't sent.
 
-## Build order (this branch, 2.0)
+## Code
 
-1. Broker days to pay, with "Usually pays in N days" on the load page and in Analytics.
-2. Migration 11 and the database methods.
-3. The client (`me`, `put`, `void`, `changes`), tested against a fake server (`httpx.MockTransport`).
-4. The run: send, read, apply; the background task and what starts a run.
-5. The Settings → Payment tracking card.
-6. The load page and dashboard: the notes, "Paid · matched by Kash", Mark unpaid's note, **Send again**.
-7. The README.
-
-Then test end to end, with Kash and LoadPilot running locally against throwaway data.
+- `loadpilot/tracking.py`: the API client, what's sent for a load, and the run.
+- `loadpilot/analytics.py`: `broker_days_to_pay`.
+- `tests/test_tracking.py`, against `tests/fake_finance_app.py`: an in-memory finance app with Kash's API.

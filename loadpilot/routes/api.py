@@ -38,6 +38,7 @@ async def read_load(load_id: int, request: Request):
     db_load = await db.get_load(load_id)
     if not db_load:
         raise HTTPException(status_code=404, detail="Load not found")
+    request.app.state.tracker.kick()
     return db_load
 
 
@@ -50,6 +51,7 @@ async def update_load(load_id: int, load_update: LoadUpdate, request: Request):
         raise HTTPException(status_code=422, detail=f"Invalid load update: {e}") from e
     if not db_load:
         raise HTTPException(status_code=404, detail="Load not found")
+    request.app.state.tracker.kick()
     return db_load
 
 
@@ -60,6 +62,7 @@ async def delete_load(load_id: int, request: Request):
     if not load or not await db.delete_load(load_id):
         raise HTTPException(status_code=404, detail="Load not found")
     await asyncio.to_thread(remove_load_documents, load)
+    request.app.state.tracker.kick()
     return {"message": "Load deleted successfully"}
 
 
@@ -72,4 +75,6 @@ async def record_payment(payment: Payment, request: Request):
     if load.status != LoadStatus.INVOICED:
         raise HTTPException(status_code=409, detail=f"Load is {load.status.value}, not awaiting payment")
     update = {"status": LoadStatus.PAID, "paid_at": payment.paid_at or date.today(), "amount_paid": payment.amount}
-    return await db.update_load(load.id, update)
+    paid = await db.update_load(load.id, update)
+    request.app.state.tracker.kick()  # a payment tracking finance app stops expecting it
+    return paid

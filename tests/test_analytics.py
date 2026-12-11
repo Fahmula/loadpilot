@@ -3,6 +3,7 @@ from datetime import date, datetime
 import pytest
 
 from loadpilot.analytics import (
+    broker_days_to_pay,
     build_analytics,
     days_overdue,
     due_date,
@@ -202,3 +203,44 @@ def test_revenue_follows_the_status_not_a_stray_amount():
     load = delivered(date(2026, 10, 2), rate=2000).model_copy(update={"amount_paid": 1500})
 
     assert load.revenue == 2000
+
+
+def paid_after(invoiced_on: date, days: int, broker: str = "Acme Logistics"):
+    invoiced_at = datetime.combine(invoiced_on, datetime.min.time())
+    return make_load(
+        broker_name=broker,
+        status=LoadStatus.PAID,
+        invoiced_at=invoiced_at,
+        paid_at=date.fromordinal(invoiced_on.toordinal() + days),
+        amount_paid=1000,
+    )
+
+
+def test_broker_days_to_pay_is_the_median_of_its_latest_payments():
+    loads = [paid_after(date(2026, 7, 1), 60)]  # paid Aug 30, before all the others
+    loads += [paid_after(date(2026, 9, day), days) for day, days in [(2, 15), (3, 18), (4, 14), (5, 20), (6, 16)]]
+
+    # The oldest payment (60 days) is outside the latest five: 15, 18, 14, 20, 16
+    assert broker_days_to_pay(loads) == {"acmelogistics": 16}
+
+
+def test_broker_days_to_pay_needs_three_payments_and_groups_spellings():
+    loads = [
+        paid_after(date(2026, 9, 1), 10, "TQL"),
+        paid_after(date(2026, 9, 2), 12, "TQL, Inc."),
+        paid_after(date(2026, 9, 3), 30, "Echo"),
+        paid_after(date(2026, 9, 4), 31, "Echo"),
+    ]
+    assert broker_days_to_pay(loads) == {}
+
+    loads.append(paid_after(date(2026, 9, 5), 14, "tql inc"))
+    assert broker_days_to_pay(loads) == {"tql": 12}
+
+
+def test_top_brokers_show_how_fast_they_pay():
+    loads = [paid_after(date(2026, 10, day), 9) for day in (1, 2, 3)]
+    loads = [load.model_copy(update={"actual_delivery_date": date(2026, 10, 1)}) for load in loads]
+
+    (broker,) = build_analytics(loads, "month", TODAY)["brokers"]
+
+    assert broker["days_to_pay"] == 9

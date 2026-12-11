@@ -12,6 +12,7 @@ from loadpilot.auth import SESSION_MAX_AGE, AuthMiddleware, HttpsSessionMiddlewa
 from loadpilot.config import BOL_DIR, DB_PATH, INVOICE_DIR, LOG_DIR, RATECON_DIR, ensure_data_dirs
 from loadpilot.database import DatabaseManager
 from loadpilot.routes import api, auth, export, settings, ui
+from loadpilot.tracking import PaymentTracker
 
 ensure_data_dirs()
 
@@ -57,10 +58,13 @@ async def lifespan(app: FastAPI):
     await db.init_db()
     app.state.db = db
     app.state.login_throttle = LoginThrottle()
+    app.state.tracker = PaymentTracker(db)
+    app.state.tracker.start()
 
     app_logger.info(f"LoadPilot {__version__} started successfully.")
     yield
     app_logger.info("Shutting down LoadPilot...")
+    await app.state.tracker.stop()
 
 
 app = FastAPI(title="LoadPilot API", version=__version__, lifespan=lifespan)

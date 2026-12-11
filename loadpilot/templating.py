@@ -69,9 +69,12 @@ def rpm(rate: float, loaded_miles: int | None) -> str:
     return f"${rate / loaded_miles:.2f}/mi" if loaded_miles else "—"
 
 
-def short_date(value: date | datetime | None, with_year: bool = True) -> str:
+def short_date(value: date | datetime | str | None, with_year: bool = True) -> str:
+    """Dec 29, 2026; also from an ISO date string, as the finance app sends them."""
     if not value:
         return "—"
+    if isinstance(value, str):
+        value = date.fromisoformat(value)
     return value.strftime("%b %-d, %Y" if with_year else "%b %-d")
 
 

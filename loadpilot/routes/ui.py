@@ -1,7 +1,7 @@
 import asyncio
 import logging
 import uuid
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -10,8 +10,8 @@ from fastapi.responses import HTMLResponse, RedirectResponse, Response
 from weasyprint import HTML
 
 from loadpilot.ai import AIError, extract_rate_con, list_models, load_ai_config, suggest_model
-from loadpilot.analytics import build_analytics, due_date, payment_terms, receivables
-from loadpilot.brokers import apply_known_broker, known_brokers
+from loadpilot.analytics import broker_days_to_pay, build_analytics, due_date, payment_terms, receivables
+from loadpilot.brokers import apply_known_broker, broker_key, known_brokers
 from loadpilot.config import BOL_DIR, INVOICE_DIR
 from loadpilot.documents import (
     UnreadableDocument,
@@ -27,6 +27,7 @@ from loadpilot.geo import estimate_road_miles, nearest_place
 from loadpilot.mailer import MailError, build_message, is_address, mail_config, send
 from loadpilot.models import Charge, Load, LoadStatus, Stop
 from loadpilot.templating import STATUS_STYLES, alert_response, templates
+from loadpilot.tracking import finance_app_name, tracking_on
 
 logger = logging.getLogger("loadpilot.routes.ui")
 router = APIRouter(tags=["UI Views"])
@@ -39,6 +40,16 @@ async def get_load_or_404(db, load_id: int) -> Load:
     if not load:
         raise HTTPException(status_code=404, detail="Load not found")
     return load
+
+
+def track_changes(request: Request):
+    """Lets payment tracking send a change to the finance app now, in the background (docs/payment-tracking.md)."""
+    request.app.state.tracker.kick()
+
+
+def tracking_summary(settings: dict) -> dict:
+    """What pages need to say about payment tracking: whether it's on, and the finance app's name and address."""
+    return {"on": tracking_on(settings), "name": finance_app_name(settings), "address": settings.get("tracking_url")}
 
 
 async def form_context(db, data) -> dict:
@@ -62,11 +73,17 @@ async def dashboard(request: Request):
     db = request.app.state.db
     settings = await db.get_all_settings()
     terms = payment_terms(settings)
+    tracking = tracking_summary(settings)
+    to_confirm = set()
+    if tracking["on"]:
+        to_confirm = {t.load_id for t in await db.get_tracked_invoices() if t.status == "needs_review" and t.load_id}
 
     return templates.TemplateResponse(
         request=request,
         name="dashboard.html",
         context={
+            "tracking": tracking,
+            "to_confirm": to_confirm,
             "company_name": settings.get("company_name") or request.state.user.username,
             "counts": await db.count_loads_by_status(),
             "month": build_analytics(await db.get_earned_loads(), "month")["current"],
@@ -109,11 +126,18 @@ async def load_detail_page(request: Request, load_id: int):
     db = request.app.state.db
     load = await get_load_or_404(db, load_id)
     settings = await db.get_all_settings()
+    days_to_pay = broker_days_to_pay(await db.get_paid_loads()).get(broker_key(load.broker_name))
     context = {
         "load": load,
         "terms": payment_terms(settings),
         "today": date.today(),
         "mail_ready": mail_config(settings) is not None,
+        "days_to_pay": days_to_pay,
+        "expected_on": load.invoiced_at.date() + timedelta(days=days_to_pay)
+        if days_to_pay is not None and load.invoiced_at
+        else None,
+        "tracking": tracking_summary(settings),
+        "tracked": await db.get_tracked_invoice(load_id),
     }
     return templates.TemplateResponse(request=request, name="load_detail.html", context=context)
 
@@ -251,6 +275,7 @@ async def edit_load(
     if load.actual_delivery_date and actual_delivery_date:
         fields["actual_delivery_date"] = actual_delivery_date
     await db.update_load(load_id, fields)
+    track_changes(request)
     return Response(headers={"HX-Redirect": f"/loads/{load_id}"})
 
 
@@ -336,7 +361,7 @@ async def generate_invoice(request: Request, load_id: int, bol_file: UploadFile 
     await db.update_load(
         load_id, {**invoiced, "status": LoadStatus.INVOICED.value, "invoice_pdf_path": invoice_web_path}
     )
-
+    track_changes(request)
     return RedirectResponse(url=f"/loads/{load_id}", status_code=303)
 
 
@@ -436,6 +461,7 @@ async def add_charge(request: Request, load_id: int, description: str = Form(...
         raise HTTPException(status_code=422, detail="Describe the charge, e.g. Detention")
     charges = [*load.charges, Charge(description=description, amount=amount)]
     await db.update_load(load_id, {"charges": charges})
+    track_changes(request)
     return RedirectResponse(url=f"/loads/{load_id}#charges", status_code=303)
 
 
@@ -449,6 +475,7 @@ async def delete_charge(request: Request, load_id: int, index: int):
         raise HTTPException(status_code=404, detail="Charge not found")
     charges = [charge for i, charge in enumerate(load.charges) if i != index]
     await db.update_load(load_id, {"charges": charges})
+    track_changes(request)
     return RedirectResponse(url=f"/loads/{load_id}#charges", status_code=303)
 
 
@@ -459,6 +486,7 @@ async def mark_paid(request: Request, load_id: int, paid_at: date = Form(...), a
     if load.status != LoadStatus.INVOICED:
         raise HTTPException(status_code=409, detail="Only an invoiced load can be marked paid")
     await db.update_load(load_id, {"status": LoadStatus.PAID, "paid_at": paid_at, "amount_paid": amount_paid})
+    track_changes(request)
     return RedirectResponse(url=f"/loads/{load_id}", status_code=303)
 
 
@@ -467,8 +495,26 @@ async def mark_unpaid(request: Request, load_id: int):
     db = request.app.state.db
     load = await get_load_or_404(db, load_id)
     if load.status == LoadStatus.PAID:
+        tracked = await db.get_tracked_invoice(load_id)
+        if tracked and tracked.followed:
+            # The finance app still has it paid, and the API can't undo that: stop following that payment
+            tracked.followed, tracked.ignored_payment = False, tracked.payment
+            await db.save_tracked_invoice(tracked)
         await db.update_load(load_id, {"status": LoadStatus.INVOICED, "paid_at": None, "amount_paid": None})
+        track_changes(request)
     return RedirectResponse(url=f"/loads/{load_id}", status_code=303)
+
+
+@router.post("/loads/{load_id}/tracking/resend")
+async def resend_to_finance_app(request: Request, load_id: int):
+    """Sends an invoice voided in the finance app again, under a new id: a void is final for its id."""
+    db = request.app.state.db
+    await get_load_or_404(db, load_id)
+    tracked = await db.get_tracked_invoice(load_id)
+    if tracked and tracked.status == "void":
+        await request.app.state.tracker.detach(tracked)
+        await request.app.state.tracker.run()
+    return RedirectResponse(url=f"/loads/{load_id}#payment", status_code=303)
 
 
 @router.get("/analytics", response_class=HTMLResponse)
@@ -484,4 +530,5 @@ async def delete_load_web(request: Request, load_id: int):
     load = await db.get_load(load_id)
     if load and await db.delete_load(load_id):
         await asyncio.to_thread(remove_load_documents, load)
+        track_changes(request)
     return Response(headers={"HX-Redirect": "/loads"})

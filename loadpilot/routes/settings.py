@@ -1,6 +1,7 @@
 import asyncio
+import json
 import re
-from datetime import date
+from datetime import date, datetime
 from typing import Literal
 
 from fastapi import APIRouter, Form, HTTPException, Request
@@ -10,6 +11,13 @@ from loadpilot.ai import PROVIDERS, AIError, build_prompt, list_models, load_ai_
 from loadpilot.auth import hash_api_token, new_api_token
 from loadpilot.mailer import MailError, build_message, mail_config, send
 from loadpilot.templating import alert_response, templates
+from loadpilot.tracking import (
+    TrackingError,
+    check_connection,
+    connected_profile,
+    connection,
+    finance_app_name,
+)
 
 router = APIRouter(prefix="/settings", tags=["Settings"])
 
@@ -61,6 +69,7 @@ async def settings_page(request: Request):
     context = await section_context(request, "company", editing=False)
     context["token"] = api_token_on_file(context["settings"])
     context["export_years"] = await request.app.state.db.get_load_years()
+    context["tracking"] = await tracking_context(request)
     return templates.TemplateResponse(request=request, name="settings.html", context=context)
 
 
@@ -97,6 +106,135 @@ async def revoke_api_token(request: Request):
     for key in ("api_token_hash", "api_token_hint", "api_token_created"):
         await db.save_setting(key, "")
     return render_api_token(request, None)
+
+
+# -----------------------------------------
+# PAYMENT TRACKING (docs/payment-tracking.md)
+# -----------------------------------------
+WEB_ADDRESS = re.compile(r"^https?://[^/\s]+")
+TRACKING_KEYS = (
+    "tracking_url",
+    "tracking_token",
+    "tracking_name",
+    "tracking_self_url",
+    "tracking_enabled",
+    "tracking_me",
+    "tracking_since",
+    "tracking_refused",
+    "tracking_last_run",
+    "tracking_last_error",
+)
+
+
+async def tracking_context(request: Request, editing: bool = False, **extra) -> dict:
+    """What the Payment Tracking card shows. Never the token: only whether one is saved."""
+    db = request.app.state.db
+    settings = await db.get_all_settings()
+    tracked = [invoice for invoice in await db.get_tracked_invoices() if invoice.load_id is not None]
+    last_run = settings.get("tracking_last_run")
+    return {
+        "connected": connection(settings) is not None,
+        "enabled": settings.get("tracking_enabled") is True,
+        "editing": editing,
+        "address": settings.get("tracking_url") or "",
+        "has_token": bool(settings.get("tracking_token")),
+        "name": settings.get("tracking_name") or "",
+        "app_name": finance_app_name(settings),
+        # Links back to loads: the address this page was opened at, until one is saved
+        "self_url": settings.get("tracking_self_url") or str(request.base_url).rstrip("/"),
+        "profile": connected_profile(settings),
+        "last_run": datetime.fromisoformat(last_run) if last_run else None,
+        "last_error": settings.get("tracking_last_error") or "",
+        "open_count": sum(invoice.status in ("open", "needs_review") for invoice in tracked),
+        "review_count": sum(invoice.status == "needs_review" for invoice in tracked),
+        **extra,
+    }
+
+
+async def render_tracking(request: Request, editing: bool = False, **extra):
+    context = {"tracking": await tracking_context(request, editing, **extra)}
+    return templates.TemplateResponse(request=request, name="partials/payment_tracking.html", context=context)
+
+
+@router.get("/tracking", response_class=HTMLResponse)
+async def tracking_card(request: Request, edit: bool = False):
+    return await render_tracking(request, editing=edit)
+
+
+@router.post("/tracking", response_class=HTMLResponse)
+async def connect_tracking(
+    request: Request,
+    address: str = Form(...),
+    token: str = Form(""),
+    name: str = Form(""),
+    self_url: str = Form(""),
+):
+    """Checks the address and token with the finance app, saves them and sends the open invoices."""
+    db = request.app.state.db
+    settings = await db.get_all_settings()
+    address, token, name, self_url = address.strip().rstrip("/"), token.strip(), name.strip(), self_url.strip()
+    typed = {"form": {"address": address, "token": token, "name": name, "self_url": self_url}}
+    token = token or settings.get("tracking_token") or ""
+    problem = None
+    if not WEB_ADDRESS.match(address):
+        problem = "Enter the address you open the finance app at, starting with https://."
+    elif self_url and not WEB_ADDRESS.match(self_url):
+        problem = "Enter LoadPilot's address starting with https://, or leave it blank."
+    elif not token:
+        problem = "Paste the token the finance app showed you."
+    if problem:
+        return await render_tracking(request, editing=True, error=problem, **typed)
+
+    tracker = request.app.state.tracker
+    try:
+        async with tracker.client(address, token) as client:
+            me = await check_connection(client)
+    except TrackingError as e:
+        return await render_tracking(request, editing=True, error=str(e), **typed)
+
+    # Another finance app, or other books in it, knows none of the invoices sent so far: start over
+    before = (settings.get("tracking_url"), connected_profile(settings).get("profile"))
+    if before != (address, me.get("profile")):
+        await db.clear_tracked_invoices()
+        await db.save_setting("tracking_since", "")
+    for key, value in {
+        "tracking_url": address,
+        "tracking_token": token,
+        "tracking_name": name,
+        "tracking_self_url": self_url,
+        "tracking_me": json.dumps(me),
+        "tracking_enabled": "true",
+        "tracking_refused": "false",
+    }.items():
+        await db.save_setting(key, value)
+    await tracker.run()
+    return await render_tracking(request, connected_now=True, was_connected=bool(before[0]))
+
+
+@router.post("/tracking/sync", response_class=HTMLResponse)
+async def sync_tracking(request: Request):
+    await request.app.state.tracker.run()
+    return await render_tracking(request, synced_now=True)
+
+
+@router.post("/tracking/enabled", response_class=HTMLResponse)
+async def toggle_tracking(request: Request):
+    form = await request.form()
+    enabled = form.get("enabled") == "true"
+    await request.app.state.db.save_setting("tracking_enabled", "true" if enabled else "false")
+    if enabled:
+        await request.app.state.tracker.run()
+    return await render_tracking(request)
+
+
+@router.post("/tracking/disconnect", response_class=HTMLResponse)
+async def disconnect_tracking(request: Request):
+    """Forgets the finance app and what was sent to it. Its invoices stay there, and loads stay as they are."""
+    db = request.app.state.db
+    for key in TRACKING_KEYS:
+        await db.save_setting(key, "")
+    await db.clear_tracked_invoices()
+    return await render_tracking(request)
 
 
 @router.get("/section/{section}", response_class=HTMLResponse)

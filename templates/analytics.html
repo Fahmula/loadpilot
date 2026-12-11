@@ -105,7 +105,10 @@
                     {% for broker in a.brokers %}
                     <tr>
                         <td class="text-base-content/50">{{ loop.index }}</td>
-                        <td class="max-w-28 truncate font-medium sm:max-w-48">{{ broker.name }}</td>
+                        <td class="max-w-28 sm:max-w-48">
+                            <div class="truncate font-medium">{{ broker.name }}</div>
+                            {% if broker.days_to_pay is not none %}<div class="truncate text-xs text-base-content/55">Pays in ~{{ broker.days_to_pay }} days</div>{% endif %}
+                        </td>
                         <td class="text-center">{{ broker.totals.loads }}</td>
                         <td class="text-right font-semibold">{{ broker.totals.revenue | money(False) }}</td>
                         <td class="text-right font-semibold text-primary">${{ "%.2f" | format(broker.totals.rpm) }}</td>
