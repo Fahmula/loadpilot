@@ -1,5 +1,16 @@
 # Changelog
 
+## [2.0.0](https://github.com/Fahmula/loadpilot/compare/v1.5.0...v2.0.0) (2026-12-11)
+
+
+### ⚠ BREAKING CHANGES
+
+* mark loads paid when a finance app sees the payment, and drop expenses ([#48](https://github.com/Fahmula/loadpilot/issues/48))
+
+### Features
+
+* mark loads paid when a finance app sees the payment, and drop expenses ([#48](https://github.com/Fahmula/loadpilot/issues/48)) ([d8edf70](https://github.com/Fahmula/loadpilot/commit/d8edf70511685c1e2e8abb80ec7d8d46a53efb7a))
+
 ## [1.5.0](https://github.com/Fahmula/loadpilot/compare/v1.4.1...v1.5.0) (2026-11-27)
 
 
