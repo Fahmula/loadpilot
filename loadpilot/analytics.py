@@ -2,14 +2,19 @@
 
 from dataclasses import dataclass
 from datetime import date, timedelta
+from statistics import median
 
-from loadpilot.models import Expense, ExpenseCategory, Load, LoadStatus
+from loadpilot.brokers import broker_key
+from loadpilot.models import Load, LoadStatus
 
 PERIODS = {"week": "This Week", "month": "This Month", "year": "This Year", "all": "All Time"}
 PREVIOUS_LABELS = {"week": "last week", "month": "last month", "year": "last year"}
 TREND_MONTHS = 6
 TOP_BROKERS = 5
 DEFAULT_PAYMENT_TERMS = 30
+# A broker's usual days to pay: the median over its latest paid loads, once there are enough to go on
+PAY_HISTORY = 5
+PAY_HISTORY_MIN = 3
 
 
 @dataclass
@@ -18,7 +23,6 @@ class Totals:
     miles: int = 0
     empty_miles: int = 0
     loads: int = 0
-    expenses: float = 0.0
 
     @property
     def rpm(self) -> float:
@@ -34,16 +38,6 @@ class Totals:
     def deadhead_pct(self) -> float:
         total = self.miles + self.empty_miles
         return self.empty_miles / total * 100 if total else 0.0
-
-    @property
-    def profit(self) -> float:
-        return self.revenue - self.expenses
-
-    @property
-    def profit_per_mile(self) -> float:
-        """Profit per mile driven, empty miles included: what each mile actually left in the driver's pocket."""
-        total = self.miles + self.empty_miles
-        return self.profit / total if total else 0.0
 
     def add(self, load: Load):
         self.revenue += load.revenue
@@ -82,8 +76,7 @@ def previous_window(period: str, start: date, today: date) -> tuple[date, date]:
 def percent_change(current: float, previous: float) -> float | None:
     if not previous:
         return None
-    # Against the size of the previous figure, so going from a loss to a profit reads as a rise
-    return (current - previous) / abs(previous) * 100
+    return (current - previous) / previous * 100
 
 
 def month_starts(today: date, count: int) -> list[date]:
@@ -93,9 +86,7 @@ def month_starts(today: date, count: int) -> list[date]:
     return starts
 
 
-def build_analytics(
-    loads: list[Load], period: str = "month", today: date | None = None, expenses: list[Expense] | None = None
-) -> dict:
+def build_analytics(loads: list[Load], period: str = "month", today: date | None = None) -> dict:
     today = today or date.today()
     if period not in PERIODS:
         period = "month"
@@ -115,19 +106,6 @@ def build_analytics(
         elif previous_start and previous_start <= day <= previous_end:
             previous.add(load)
 
-    # Expenses count on the day they were paid, in the same windows as the revenue they're set against
-    categories: dict[ExpenseCategory, float] = {}
-    for expense in expenses or []:
-        if start is None or start <= expense.spent_on <= today:
-            current.expenses += expense.amount
-            categories[expense.category] = categories.get(expense.category, 0.0) + expense.amount
-        elif previous_start and previous_start <= expense.spent_on <= previous_end:
-            previous.expenses += expense.amount
-    expense_categories = [
-        {"category": category, "amount": amount, "percent": round(amount / current.expenses * 100)}
-        for category, amount in sorted(categories.items(), key=lambda item: item[1], reverse=True)
-    ]
-
     # Revenue per calendar month for the chart, oldest first
     starts = month_starts(today, TREND_MONTHS)
     trend = []
@@ -143,6 +121,7 @@ def build_analytics(
         month["percent"] = round(month["revenue"] / peak * 100) if peak else 0
 
     top_brokers = sorted(brokers.items(), key=lambda item: item[1].revenue, reverse=True)[:TOP_BROKERS]
+    days_to_pay = broker_days_to_pay(loads)  # over all their loads, not just this period's
     has_comparison = start is not None
 
     return {
@@ -157,14 +136,13 @@ def build_analytics(
             "rpm": percent_change(current.rpm, previous.rpm) if has_comparison else None,
             "all_in_rpm": percent_change(current.all_in_rpm, previous.all_in_rpm) if has_comparison else None,
             "loads": percent_change(current.loads, previous.loads) if has_comparison else None,
-            "expenses": percent_change(current.expenses, previous.expenses) if has_comparison else None,
-            "profit": percent_change(current.profit, previous.profit) if has_comparison else None,
         },
         "trend": trend,
         "trend_peak": peak,
-        "brokers": [{"name": name, "totals": totals} for name, totals in top_brokers],
-        "tracks_expenses": bool(expenses),
-        "expense_categories": expense_categories,
+        "brokers": [
+            {"name": name, "totals": totals, "days_to_pay": days_to_pay.get(broker_key(name))}
+            for name, totals in top_brokers
+        ],
     }
 
 
@@ -197,3 +175,22 @@ def receivables(unpaid: list[Load], terms: int, today: date | None = None) -> di
         "overdue_count": len(overdue),
         "overdue_total": sum(load.total_amount for load in overdue),
     }
+
+
+def broker_days_to_pay(paid: list[Load]) -> dict[str, int]:
+    """How many days each broker (by broker_key) usually takes to pay an invoice.
+
+    The median over its latest PAY_HISTORY paid loads, and only once it has PAY_HISTORY_MIN: until then the
+    payment terms are the better guess. Many brokers pay well before terms, so this is what to expect.
+    """
+    history: dict[str, list[tuple[date, int]]] = {}
+    for load in paid:
+        if load.status == LoadStatus.PAID and load.paid_at and load.invoiced_at:
+            days = max((load.paid_at - load.invoiced_at.date()).days, 0)
+            history.setdefault(broker_key(load.broker_name), []).append((load.paid_at, days))
+    usual = {}
+    for key, payments in history.items():
+        latest = sorted(payments, reverse=True)[:PAY_HISTORY]
+        if len(latest) >= PAY_HISTORY_MIN:
+            usual[key] = round(median(days for _, days in latest))
+    return usual

@@ -7,6 +7,8 @@
 {% set overdue = days_overdue(load, terms, today) %}
 {% set due = due_date(load, terms) %}
 {% set paid = load.status == "Paid" %}
+{% set app = tracking.name %}
+{% set App = app[:1] | upper ~ app[1:] %}
 
 {% macro metric(icon_name, value, label) -%}
 <div class="flex min-w-0 items-center justify-center gap-2 px-2">
@@ -233,6 +235,46 @@
             {% elif due %}
             <p class="mt-4 flex items-center gap-2 text-sm text-base-content/70">{{ icon("clock", "size-4") }} Payment due {{ due | short_date }} (net {{ terms }})</p>
             {% endif %}
+            {% if days_to_pay is not none %}
+            <p class="mt-2 flex items-center gap-2 text-sm text-base-content/70">{{ icon("chart-line", "size-4 shrink-0") }}
+                <span>{{ load.broker_name }} usually pays in {{ days_to_pay }} day{{ "s" if days_to_pay != 1 }}{% if expected_on and expected_on >= today %}, so expect it around {{ expected_on | short_date(False) }}{% endif %}.</span></p>
+            {% endif %}
+
+            {# What the finance app says about this invoice (docs/payment-tracking.md) #}
+            {% if tracking.on and tracked %}
+                {% if tracked.status == "needs_review" and tracked.review %}
+                <div role="alert" class="alert alert-soft alert-info mt-4 items-start text-sm">
+                    {{ icon("info", "size-5") }}
+                    <div>
+                        <p><strong>{{ App }} found a likely payment ({{ tracked.review.score }}).</strong> Confirm it in {% if tracking.address %}<a href="{{ tracking.address }}" target="_blank" rel="noopener" class="link">{{ app }}</a>{% else %}{{ app }}{% endif %}, and this load is marked paid.</p>
+                        {% if tracked.review.reasons %}<ul class="mt-1 list-disc pl-4 text-xs opacity-80">{% for reason in tracked.review.reasons %}<li>{{ reason }}</li>{% endfor %}</ul>{% endif %}
+                    </div>
+                </div>
+                {% elif tracked.status == "paid" and tracked.payment %}
+                <div role="alert" class="alert alert-soft alert-warning mt-4 text-sm">
+                    {{ icon("circle-alert", "size-5") }}
+                    <span>{{ App }} still shows {{ load.invoice_number }} paid by a deposit on {{ tracked.payment.paid_on | short_date }}. Undo it in {{ app }} too.</span>
+                </div>
+                {% elif tracked.status == "void" and not tracked.voided_here %}
+                {% set reasons = {"cancelled": "cancelled", "paid_elsewhere": "paid elsewhere", "written_off": "written off"} %}
+                <div role="alert" class="alert alert-soft alert-warning mt-4 text-sm">
+                    {{ icon("circle-alert", "size-5") }}
+                    <span class="flex-1">{{ App }} stopped tracking this invoice{% if tracked.void and tracked.void.reason %} ({{ reasons.get(tracked.void.reason, tracked.void.reason) }}){% endif %}.</span>
+                    <form method="post" action="/loads/{{ load.id }}/tracking/resend">
+                        <button type="submit" class="btn btn-sm rounded-lg">Send Again</button>
+                    </form>
+                </div>
+                {% elif tracked.error %}
+                <div role="alert" class="alert alert-soft alert-error mt-4 text-sm">
+                    {{ icon("circle-alert", "size-5") }}
+                    <span>Couldn't send this invoice to {{ app }}: {{ tracked.error }}</span>
+                </div>
+                {% elif tracked.status == "open" %}
+                <p class="mt-2 flex items-center gap-2 text-sm text-base-content/70">{{ icon("coins", "size-4 shrink-0") }} <span>Tracked by {{ app }}. It marks this load paid when the deposit arrives.</span></p>
+                {% endif %}
+            {% elif tracking.on %}
+            <p class="mt-2 flex items-center gap-2 text-sm text-base-content/60">{{ icon("coins", "size-4 shrink-0") }} <span>Not sent to {{ app }} yet. It goes with the next sync.</span></p>
+            {% endif %}
             {% if load.invoice_pdf_path %}
             {% if request.query_params.get("bol_missing") %}
             <div role="alert" class="alert alert-soft alert-warning mt-4 text-sm">
@@ -305,8 +347,19 @@
             {% if short > 0.005 %}
             <p class="mt-3 text-sm text-warning">{{ short | money }} less than the {{ load.total_amount | money }} billed.</p>
             {% endif %}
+            {% set followed = tracked and tracked.followed and tracked.payment %}
+            {% if followed %}
+            {% set how = {"auto": "Matched by " ~ app, "confirmed": "Confirmed in " ~ app, "manual": "Marked paid in " ~ app} %}
+            <div class="mt-3 rounded-xl bg-base-200/60 p-3 text-sm">
+                <p class="flex items-center gap-2 font-medium">{{ icon("coins", "size-4 shrink-0 text-success") }}
+                    {{ how.get(tracked.payment.matched_by, "Paid in " ~ app) }}{% if tracked.payment.score is not none %} ({{ tracked.payment.score }}){% endif %}</p>
+                {% if tracked.payment.reasons %}<ul class="mt-1 list-disc pl-6 text-xs text-base-content/60">{% for reason in tracked.payment.reasons %}<li>{{ reason }}</li>{% endfor %}</ul>{% endif %}
+                {% if tracked.payment.paid_together_with %}<p class="mt-1 pl-6 text-xs text-base-content/60">Paid together with {{ tracked.payment.paid_together_with | join(", ") }}</p>{% endif %}
+            </div>
+            {% endif %}
             <form method="post" action="/loads/{{ load.id }}/unpaid" class="mt-3">
-                <button type="submit" class="btn btn-ghost btn-sm w-full" onclick="return confirm('Move this load back to awaiting payment?')">Undo paid</button>
+                <button type="submit" class="btn btn-ghost btn-sm w-full" onclick="return confirm(this.dataset.confirm)"
+                        data-confirm="Move this load back to awaiting payment?{% if followed %} {{ App }} still has it paid, so undo it there too.{% endif %}">Undo paid</button>
             </form>
         </div>
         {% endif %}

@@ -5,7 +5,7 @@ import pytest
 
 from loadpilot import database
 from loadpilot.database import MIGRATIONS, DatabaseManager
-from loadpilot.models import LoadStatus
+from loadpilot.models import LoadStatus, TrackedInvoice
 
 from .conftest import make_load
 
@@ -254,6 +254,19 @@ async def test_migration_gives_existing_loads_no_stops(tmp_path, monkeypatch):
     assert (await manager.get_load(1)).stops == []
 
 
+# 8: v1.4.1, released before invoice email; 9: with invoice email (#40)
+@pytest.mark.parametrize("version", [8, 9])
+async def test_upgrading_keeps_invoice_email(tmp_path, monkeypatch, version):
+    manager = await legacy_database(tmp_path, monkeypatch, version)
+
+    await manager.init_db()
+
+    async with aiosqlite.connect(manager.db_path) as conn, conn.execute("PRAGMA table_info(loads)") as cursor:
+        assert {"invoice_emailed_at", "invoice_emailed_to"} <= {row[1] for row in await cursor.fetchall()}
+    saved = await manager.add_load(make_load())  # loads still save and read back with every column in place
+    assert (await manager.get_load(saved.id)).invoice_emailed_at is None
+
+
 async def test_add_load_stamps_created_at(db):
     saved = await db.add_load(make_load())
 
@@ -314,3 +327,29 @@ async def test_migration_moves_gemini_key_to_provider_settings(tmp_path):
 
 async def test_fresh_database_has_no_ai_model_preset(db):
     assert await db.get_all_settings() == {}
+
+
+async def test_upgrading_adds_payment_tracking(tmp_path, monkeypatch):
+    manager = await legacy_database(tmp_path, monkeypatch, version=10)
+    await manager.init_db()
+
+    load = await manager.add_load(make_load(status=LoadStatus.INVOICED, invoice_number="INV-1001"))
+    tracked = await manager.save_tracked_invoice(
+        TrackedInvoice(load_id=load.id, external_id="INV-1001", sent={"amount": "2500.00"}, status="open")
+    )
+    assert await manager.get_tracked_invoice(load.id) == tracked
+    assert (await manager.get_tracked_by_external_id("INV-1001")).sent == {"amount": "2500.00"}
+
+
+async def test_deleting_a_load_leaves_its_invoice_to_be_cancelled(db):
+    open_load = await db.add_load(make_load())
+    paid_load = await db.add_load(make_load())
+    await db.save_tracked_invoice(TrackedInvoice(load_id=open_load.id, external_id="INV-1001", status="open"))
+    await db.save_tracked_invoice(TrackedInvoice(load_id=paid_load.id, external_id="INV-1002", status="paid"))
+
+    await db.delete_load(open_load.id)
+    await db.delete_load(paid_load.id)
+
+    cancelled, paid = await db.get_tracked_invoices()
+    assert (cancelled.load_id, cancelled.pending_void) == (None, "cancelled")
+    assert (paid.load_id, paid.pending_void) == (None, None)  # paid there: nothing to cancel

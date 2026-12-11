@@ -76,6 +76,13 @@
             <h2 class="section-title">Awaiting Payment</h2>
             <span class="text-sm font-bold text-primary">{{ awaiting.total | money }}</span>
         </div>
+        {% if to_confirm %}
+        <a href="{{ tracking.address }}" target="_blank" rel="noopener" class="alert alert-soft alert-info mb-3 text-sm">
+            {{ icon("coins", "size-5") }}
+            <span class="flex-1">{{ to_confirm | length }} payment{{ "s" if to_confirm | length != 1 }} to confirm in {{ tracking.name }}</span>
+            {{ icon("external-link", "size-4") }}
+        </a>
+        {% endif %}
         <div class="card-soft divide-y divide-base-300">
             {% for load in awaiting.loads[:5] %}
             {% set overdue = days_overdue(load, terms) %}
@@ -87,7 +94,9 @@
                 </div>
                 <div class="text-right">
                     <div class="font-bold">{{ load.total_amount | money }}</div>
-                    {% if overdue %}
+                    {% if load.id in to_confirm %}
+                    <div class="text-xs font-semibold text-info">To confirm</div>
+                    {% elif overdue %}
                     <div class="text-xs font-semibold text-error">{{ overdue }}d overdue</div>
                     {% elif due_date(load, terms) %}
                     <div class="text-xs text-base-content/60">Due {{ due_date(load, terms) | short_date(False) }}</div>

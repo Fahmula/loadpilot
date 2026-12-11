@@ -89,31 +89,35 @@ class Load(BaseModel):
         return (self.loaded_miles or 0) + (self.empty_miles or 0)
 
 
-class ExpenseCategory(StrEnum):
-    FUEL = "Fuel"
-    MAINTENANCE = "Maintenance & repairs"
-    TOLLS = "Tolls & scales"
-    INSURANCE = "Insurance"
-    TRUCK_PAYMENT = "Truck & trailer payment"
-    PERMITS = "Permits & fees"
-    PARKING = "Parking"
-    OTHER = "Other"
-
-
-class Expense(BaseModel):
-    """A cost of running the truck, counted against revenue in Analytics on the day it was paid."""
-
-    id: int | None = None
-    spent_on: date
-    category: ExpenseCategory
-    amount: float = Field(gt=0)
-    note: str | None = None
-
-
 class User(BaseModel):
     id: int
     username: str
     password_hash: str
+
+
+class TrackedInvoice(BaseModel):
+    """An invoice sent to the finance app that tracks payments (docs/payment-tracking.md), and what it said.
+
+    One per receivable there. A load has at most one attached (load_id); a void one that had to be sent again
+    under a new id, or one whose load was deleted, stays detached with load_id None.
+    """
+
+    id: int | None = None
+    load_id: int | None = None
+    external_id: str
+    sent: dict | None = None  # the body of the last PUT that succeeded
+    sent_at: datetime | None = None
+    pending_void: str | None = None  # a void still to send, for a deleted load
+    # What the finance app last said: open, needs_review, paid or void, with the matching details
+    status: str | None = None
+    remote_updated_at: str | None = None
+    review: dict | None = None
+    payment: dict | None = None
+    void: dict | None = None
+    voided_here: bool = False  # LoadPilot voided it, rather than someone in the finance app
+    followed: bool = False  # LoadPilot marked the load paid because of this payment
+    ignored_payment: dict | None = None  # the payment left behind by Mark unpaid
+    error: str | None = None  # why the last send failed
 
 
 class LoadUpdate(BaseModel):

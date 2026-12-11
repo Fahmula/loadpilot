@@ -1,12 +1,11 @@
 # LoadPilot
 
-**Load management and invoicing for owner-operator truck drivers.** Scan a rate con, track the load from pickup to payment, send the invoice with the signed BOL attached, and see what you actually made per mile. It runs on your own server, and it's built for your phone.
+**Load management and invoicing for owner-operator truck drivers.** Scan a rate con, track the load from pickup to payment, send the invoice with the signed BOL attached, and see what each mile paid. It runs on your own server, and it's built for your phone.
 
 <p align="center">
   <img src="docs/screenshots/dashboard.webp" width="200" alt="Dashboard: active loads, this month's revenue and miles, recent loads and invoices awaiting payment">
   <img src="docs/screenshots/load.webp" width="200" alt="A load: rate, miles and RPM, the timeline from pickup to paid, and the route with its stops">
-  <img src="docs/screenshots/analytics.webp" width="200" alt="Analytics: revenue, RPM, deadhead, expenses and profit, compared with last month">
-  <img src="docs/screenshots/expenses.webp" width="200" alt="Expenses: fuel, tolls, insurance and the truck payment, grouped by month">
+  <img src="docs/screenshots/analytics.webp" width="200" alt="Analytics: revenue, RPM, deadhead and loads, compared with last month, and your top brokers">
 </p>
 
 ## What it does
@@ -15,9 +14,10 @@
 - **Follow every load** from Active to Delivered, Invoiced and Paid, including multi-stop loads. It estimates empty (deadhead) miles from your last delivery, and remembers brokers you've hauled for.
 - **Build the invoice in one tap.** Attach the signed BOL, and LoadPilot makes a PDF invoice with the BOL as its last page. Add detention, layover, lumper or TONU charges, and rebuild the invoice if they change.
 - **Email it to the broker** from the load page, through your own email account.
-- **Get paid on time.** Payment terms, due dates and overdue invoices are on the dashboard. Record short pays and quick-pay fees when you mark a load paid.
-- **Know your numbers.** Revenue, loaded and all-in RPM, deadhead percentage, top brokers, and your expenses (fuel, the truck payment, insurance, repairs), so you see profit and profit per mile, not just gross.
-- **Keep your data.** Export loads and expenses as CSV for your accountant, and download a full backup in one tap.
+- **Get paid on time.** Payment terms, due dates and overdue invoices are on the dashboard, along with how many days each broker usually takes to pay. Record short pays and quick-pay fees when you mark a load paid.
+- **Know when a broker pays**, if you like. Connect a finance app that syncs your bank, such as [Kash](https://github.com/Fahmula/kash), and LoadPilot marks a load paid when its deposit lands. See [Payment tracking](#payment-tracking).
+- **Know your numbers.** Revenue, loaded and all-in RPM, deadhead percentage and your top brokers, for the week, month or year, compared with the one before.
+- **Keep your data.** Export loads as CSV for your accountant, and download a full backup in one tap.
 - **Install it on your phone.** It's a web app you add to your home screen, with no app store involved.
 - **Connect other apps** with an API token, for example a bank feed that marks invoices paid.
 
@@ -58,7 +58,7 @@ Everything lives in the folder mounted at `/config`:
 
 ```
 config/
-├── loadpilot.db   # loads, expenses, settings and your account
+├── loadpilot.db   # loads, settings and your account
 ├── ratecons/      # rate confirmations
 ├── bols/          # signed BOLs
 ├── invoices/      # invoice PDFs
@@ -119,6 +119,17 @@ docker exec -it loadpilot python -m loadpilot.cli reset-password
 # List rate cons, BOLs and invoices that no load links to any more; add --delete to remove them
 docker exec -it loadpilot python -m loadpilot.cli clean-documents
 ```
+
+## Payment tracking
+
+Optional. LoadPilot can send each invoice to a finance app that sees your bank deposits, and mark the load paid when that app says a deposit paid it. The finance app does the matching, and asks you to confirm in it when it isn't sure. LoadPilot never sees your bank data: it sends the broker, amount, dates and invoice number, and gets back when it was paid and how much.
+
+It works with any app that offers the same receivables API. [Kash](https://github.com/Fahmula/kash) does:
+
+1. In Kash, open your business's books, then **Settings → Connected apps → Connect an app**. Copy the address and token it shows.
+2. In LoadPilot, paste them into **Settings → Payment Tracking**. LoadPilot sends your open invoices, then syncs every 15 minutes.
+
+If both run in Docker on one host, use Kash's address on the internal network, or HTTPS. How it works, and what each side does in each case, is in [docs/payment-tracking.md](docs/payment-tracking.md).
 
 ## API
 

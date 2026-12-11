@@ -1,0 +1,92 @@
+{% from "macros/ui.html" import icon_tile %}
+{# The Payment Tracking card, swapped whole by every action on it. docs/payment-tracking.md #}
+{% set t = tracking %}
+{% set swap = 'hx-target="#payment-tracking" hx-swap="outerHTML"' | safe %}
+<section id="payment-tracking" class="card-soft p-5">
+    <div class="mb-4 flex items-center gap-3">
+        {{ icon_tile("coins", "primary") }}
+        <div class="min-w-0 flex-1">
+            <h2 class="font-bold">Payment Tracking</h2>
+            <p class="truncate text-xs text-base-content/60">Knows when a broker pays</p>
+        </div>
+        {% if t.connected and not t.editing %}
+        <button class="btn btn-soft btn-primary btn-sm rounded-lg" hx-get="/settings/tracking?edit=true" {{ swap }}>{{ icon("pencil", "size-4") }} Edit</button>
+        {% endif %}
+    </div>
+
+    {% if t.editing or not t.connected %}
+    {% set form = t.form or {} %}
+    {% if not t.connected %}
+    <p class="mb-4 text-sm text-base-content/70">Connect a finance app that syncs your bank, such as Kash. LoadPilot sends it each invoice, and it tells LoadPilot when a broker's deposit pays one. Optional: <strong>Mark Paid</strong> works either way.</p>
+    {% endif %}
+    <form class="space-y-3" hx-post="/settings/tracking" {{ swap }} hx-disabled-elt="find button[type=submit]">
+        <label class="floating-label"><span>Finance app address</span>
+            <input type="url" name="address" class="input w-full" placeholder="Finance app address, e.g. https://kash.example.com" value="{{ form.address or t.address }}" autocomplete="off" autocapitalize="off" spellcheck="false" required></label>
+        <label class="floating-label"><span>Token</span>
+            <input type="password" name="token" class="input w-full" value="{{ form.token or '' }}" autocomplete="off"
+                   placeholder="{% if t.has_token %}Saved. Paste a new token to replace it{% else %}Token from the finance app{% endif %}" {% if not t.has_token %}required{% endif %}></label>
+        <label class="floating-label"><span>Name (optional)</span>
+            <input type="text" name="name" class="input w-full" placeholder="Name to show, e.g. Kash" value="{{ form.name or t.name }}" maxlength="40"></label>
+        <label class="floating-label"><span>LoadPilot's address</span>
+            <input type="url" name="self_url" class="input w-full" placeholder="LoadPilot's address" value="{{ form.self_url or t.self_url }}" autocomplete="off" autocapitalize="off" spellcheck="false"></label>
+        <p class="-mt-1 text-xs text-base-content/60">In Kash: open your business's books, then Settings → Connected apps → Connect an app. It shows the address and token. LoadPilot sends each invoice's broker, amount, dates and a link back here. It never gets your bank details. The token is stored on your server and never shown again.</p>
+        {% if t.error %}
+        <div role="alert" class="alert alert-soft alert-error text-sm">{{ icon("circle-alert", "size-5") }}<span>{{ t.error }}</span></div>
+        {% endif %}
+        <div class="flex gap-2 pt-1">
+            {% if t.connected %}
+            <button type="button" class="btn btn-ghost flex-1 rounded-xl" hx-get="/settings/tracking" {{ swap }}>Cancel</button>
+            {% endif %}
+            <button type="submit" class="btn btn-primary flex-1 rounded-xl">
+                <span class="htmx-indicator loading loading-spinner loading-sm"></span>
+                {{ icon("check", "size-4") }} {{ "Save" if t.connected else "Connect" }}
+            </button>
+        </div>
+    </form>
+
+    {% else %}
+    {% set app = t.app_name %}
+    {% set App = app[:1] | upper ~ app[1:] %}
+    {% if t.connected_now and not t.last_error %}
+    <div role="alert" class="alert alert-soft alert-success mb-4 text-sm">{{ icon("circle-check", "size-5") }}<span>{{ "Saved" if t.was_connected else "Connected" }}. {{ App }} is tracking {{ t.open_count }} open invoice{{ "s" if t.open_count != 1 }}.</span></div>
+    {% endif %}
+    <div class="min-w-0">
+        <div class="truncate font-semibold">{{ t.profile.profile or t.address }}</div>
+        <div class="truncate text-sm text-base-content/70">{% if t.name %}{{ t.name }} · {% endif %}<span class="font-mono">{{ t.address | replace("https://", "") | replace("http://", "") }}</span></div>
+    </div>
+    <p class="mt-3 text-sm text-base-content/70">
+        {% if t.profile and t.profile.match_threshold is none %}{{ App }} asks you to confirm every payment.
+        {% elif t.profile.match_threshold %}{{ App }} marks an invoice paid on its own at a score of {{ t.profile.match_threshold }} or more with the exact amount, and asks you about the rest.
+        {% endif %}
+    </p>
+
+    {% if t.enabled %}
+    <div class="mt-3 grid grid-cols-2 gap-2 text-sm">
+        <div><span class="text-xs text-base-content/60">Open invoices</span><div class="font-semibold">{{ t.open_count }}</div></div>
+        <div><span class="text-xs text-base-content/60">To confirm</span>
+            <div class="font-semibold">{% if t.review_count %}<a href="{{ t.address }}" target="_blank" rel="noopener" class="link text-warning">{{ t.review_count }} in {{ app }}</a>{% else %}0{% endif %}</div></div>
+    </div>
+    <p class="mt-3 text-xs text-base-content/60">
+        {% if t.last_run %}Last synced {{ t.last_run.strftime("%b %-d, %-I:%M %p") }}{% else %}Not synced yet{% endif %}. Syncs every 15 minutes.
+    </p>
+    {% if t.last_error %}
+    <div role="alert" class="alert alert-soft alert-error mt-3 text-sm">{{ icon("circle-alert", "size-5") }}<span>{{ t.last_error }}</span></div>
+    {% elif t.synced_now %}
+    <p class="mt-2 flex items-center gap-2 text-sm text-success">{{ icon("circle-check", "size-4") }} Synced.</p>
+    {% endif %}
+    <button class="btn btn-outline btn-sm mt-4 w-full rounded-xl border-base-300" hx-post="/settings/tracking/sync" {{ swap }} hx-disabled-elt="this">
+        <span class="htmx-indicator loading loading-spinner loading-xs"></span> Sync Now
+    </button>
+    {% else %}
+    <p class="mt-3 text-sm font-medium text-warning">Off. LoadPilot isn't sending invoices or reading payments.</p>
+    {% endif %}
+
+    <label class="mt-4 flex cursor-pointer items-center gap-3 border-t border-base-300/70 pt-4">
+        <input type="checkbox" class="toggle toggle-primary" name="enabled" value="true" {% if t.enabled %}checked{% endif %}
+               hx-post="/settings/tracking/enabled" hx-trigger="change" {{ swap }}>
+        <span class="text-sm font-medium">Track payments</span>
+    </label>
+    <button class="btn btn-ghost btn-sm mt-3 w-full text-error" hx-post="/settings/tracking/disconnect" {{ swap }}
+            hx-confirm="Disconnect {{ app }}? LoadPilot stops sending invoices and forgets the token. Your loads stay as they are, and so does everything in {{ app }}.">Disconnect</button>
+    {% endif %}
+</section>

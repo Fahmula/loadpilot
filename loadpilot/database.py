@@ -7,7 +7,7 @@ from datetime import date, datetime
 import aiosqlite
 from pydantic import BaseModel
 
-from loadpilot.models import Charge, Expense, Load, LoadStatus, Stop, User
+from loadpilot.models import Charge, Load, LoadStatus, Stop, TrackedInvoice, User
 
 logger = logging.getLogger("loadpilot.database")
 
@@ -67,7 +67,8 @@ MIGRATIONS: list[list[str]] = [
         "ALTER TABLE loads ADD COLUMN invoice_emailed_at TEXT",
         "ALTER TABLE loads ADD COLUMN invoice_emailed_to TEXT",
     ],
-    # 10: expenses (fuel, repairs, insurance...), for profit in Analytics
+    # 10: expenses, logged in v1.5.0. LoadPilot no longer reads them (spending belongs in a finance app),
+    # but the table and anything in it stay, so nobody loses what they logged; backups still include it
     [
         """
         CREATE TABLE expenses (
@@ -80,7 +81,32 @@ MIGRATIONS: list[list[str]] = [
         )
         """,
     ],
+    # 11: invoices sent to a finance app for payment tracking (docs/payment-tracking.md)
+    [
+        """
+        CREATE TABLE tracked_invoices (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            load_id INTEGER UNIQUE,
+            external_id TEXT NOT NULL UNIQUE,
+            sent TEXT,
+            sent_at TEXT,
+            pending_void TEXT,
+            status TEXT,
+            remote_updated_at TEXT,
+            review TEXT,
+            payment TEXT,
+            void TEXT,
+            voided_here INTEGER NOT NULL DEFAULT 0,
+            followed INTEGER NOT NULL DEFAULT 0,
+            ignored_payment TEXT,
+            error TEXT
+        )
+        """,
+    ],
 ]
+
+# tracked_invoices columns held as JSON
+TRACKED_JSON = ("sent", "review", "payment", "void", "ignored_payment")
 
 
 # Load fields stored as a JSON list of models
@@ -339,6 +365,13 @@ class DatabaseManager:
 
     async def delete_load(self, load_id: int) -> bool:
         async with aiosqlite.connect(self.db_path) as db:
+            # Its invoice stays tracked, detached, until the finance app hears it was cancelled; one that was
+            # paid or voided there already has nothing left to say
+            await db.execute(
+                "UPDATE tracked_invoices SET load_id = NULL, pending_void = CASE WHEN status IN ('paid', 'void') "
+                "THEN NULL ELSE 'cancelled' END WHERE load_id = ?",
+                (load_id,),
+            )
             cursor = await db.execute("DELETE FROM loads WHERE id = ?", (load_id,))
             await db.commit()
             return cursor.rowcount > 0
@@ -383,6 +416,10 @@ class DatabaseManager:
             "SELECT * FROM loads WHERE status IN (?, ?, ?)",
             (LoadStatus.DELIVERED, LoadStatus.INVOICED, LoadStatus.PAID),
         )
+
+    async def get_paid_loads(self) -> list[Load]:
+        """Paid loads: each broker's payment history."""
+        return await self._fetch_loads("SELECT * FROM loads WHERE status = ?", (LoadStatus.PAID,))
 
     async def get_unpaid_invoices(self) -> list[Load]:
         """Invoiced loads still waiting on the broker's payment, oldest invoice first."""
@@ -436,38 +473,58 @@ class DatabaseManager:
                     counts[LoadStatus(status)] = count
         return counts
 
-    # -----------------------------------------
-    # EXPENSES
-    # -----------------------------------------
-    async def add_expense(self, expense: Expense) -> Expense:
-        async with aiosqlite.connect(self.db_path) as db:
-            cursor = await db.execute(
-                "INSERT INTO expenses (spent_on, category, amount, note) VALUES (?, ?, ?, ?)",
-                (expense.spent_on.isoformat(), expense.category.value, expense.amount, expense.note),
-            )
-            await db.commit()
-            return expense.model_copy(update={"id": cursor.lastrowid})
-
-    async def get_expenses(self, limit: int | None = None) -> list[Expense]:
-        """Newest first."""
-        query = "SELECT id, spent_on, category, amount, note FROM expenses ORDER BY spent_on DESC, id DESC"
-        async with aiosqlite.connect(self.db_path) as db:
-            db.row_factory = aiosqlite.Row
-            async with db.execute(query + (" LIMIT ?" if limit else ""), (limit,) if limit else ()) as cursor:
-                return [Expense(**dict(row)) for row in await cursor.fetchall()]
-
-    async def count_expenses(self) -> int:
-        async with aiosqlite.connect(self.db_path) as db, db.execute("SELECT COUNT(*) FROM expenses") as cursor:
-            return (await cursor.fetchone())[0]
-
-    async def delete_expense(self, expense_id: int) -> bool:
-        async with aiosqlite.connect(self.db_path) as db:
-            cursor = await db.execute("DELETE FROM expenses WHERE id = ?", (expense_id,))
-            await db.commit()
-            return cursor.rowcount > 0
-
     async def _fetch_loads(self, query: str, params: tuple) -> list[Load]:
         async with aiosqlite.connect(self.db_path) as db:
             db.row_factory = aiosqlite.Row
             async with db.execute(query, params) as cursor:
                 return [self._row_to_load(row) for row in await cursor.fetchall()]
+
+    # -----------------------------------------
+    # PAYMENT TRACKING
+    # -----------------------------------------
+    async def get_tracked_invoices(self) -> list[TrackedInvoice]:
+        return await self._fetch_tracked("SELECT * FROM tracked_invoices ORDER BY id", ())
+
+    async def get_tracked_invoice(self, load_id: int) -> TrackedInvoice | None:
+        tracked = await self._fetch_tracked("SELECT * FROM tracked_invoices WHERE load_id = ?", (load_id,))
+        return tracked[0] if tracked else None
+
+    async def get_tracked_by_external_id(self, external_id: str) -> TrackedInvoice | None:
+        query = "SELECT * FROM tracked_invoices WHERE external_id = ?"
+        tracked = await self._fetch_tracked(query, (external_id,))
+        return tracked[0] if tracked else None
+
+    async def save_tracked_invoice(self, tracked: TrackedInvoice) -> TrackedInvoice:
+        row = tracked.model_dump(exclude={"id"})
+        for column in TRACKED_JSON:
+            row[column] = json.dumps(row[column]) if row[column] is not None else None
+        row["sent_at"] = tracked.sent_at.isoformat() if tracked.sent_at else None
+        async with aiosqlite.connect(self.db_path) as db:
+            if tracked.id is None:
+                columns = ", ".join(row)
+                cursor = await db.execute(
+                    f"INSERT INTO tracked_invoices ({columns}) VALUES ({', '.join('?' * len(row))})",
+                    tuple(row.values()),
+                )
+                tracked.id = cursor.lastrowid
+            else:
+                assignments = ", ".join(f"{column} = ?" for column in row)
+                await db.execute(f"UPDATE tracked_invoices SET {assignments} WHERE id = ?", (*row.values(), tracked.id))
+            await db.commit()
+        return tracked
+
+    async def clear_tracked_invoices(self):
+        """Forgets every tracked invoice: for a new finance app, or none."""
+        async with aiosqlite.connect(self.db_path) as db:
+            await db.execute("DELETE FROM tracked_invoices")
+            await db.commit()
+
+    async def _fetch_tracked(self, query: str, params: tuple) -> list[TrackedInvoice]:
+        async with aiosqlite.connect(self.db_path) as db:
+            db.row_factory = aiosqlite.Row
+            async with db.execute(query, params) as cursor:
+                rows = [dict(row) for row in await cursor.fetchall()]
+        for row in rows:
+            for column in TRACKED_JSON:
+                row[column] = json.loads(row[column]) if row[column] else None
+        return [TrackedInvoice(**row) for row in rows]

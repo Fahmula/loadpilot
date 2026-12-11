@@ -17,6 +17,13 @@ from fastapi.testclient import TestClient  # noqa: E402
 import app as app_module  # noqa: E402
 from loadpilot.database import DatabaseManager  # noqa: E402
 from loadpilot.models import Load, LoadStatus  # noqa: E402
+from loadpilot.tracking import PaymentTracker  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def no_background_tracking(monkeypatch):
+    """Payment tracking runs only when a test asks, so nothing changes under a test's feet."""
+    monkeypatch.setattr(PaymentTracker, "start", lambda self: None)
 
 
 @pytest.fixture

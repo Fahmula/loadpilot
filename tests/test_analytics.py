@@ -3,15 +3,15 @@ from datetime import date, datetime
 import pytest
 
 from loadpilot.analytics import (
+    broker_days_to_pay,
     build_analytics,
     days_overdue,
     due_date,
     payment_terms,
-    percent_change,
     previous_window,
     receivables,
 )
-from loadpilot.models import Charge, Expense, ExpenseCategory, LoadStatus
+from loadpilot.models import Charge, LoadStatus
 
 from .conftest import make_load
 
@@ -205,41 +205,42 @@ def test_revenue_follows_the_status_not_a_stray_amount():
     assert load.revenue == 2000
 
 
-def expense(day: date, amount: float, category=ExpenseCategory.FUEL):
-    return Expense(spent_on=day, category=category, amount=amount)
+def paid_after(invoiced_on: date, days: int, broker: str = "Acme Logistics"):
+    invoiced_at = datetime.combine(invoiced_on, datetime.min.time())
+    return make_load(
+        broker_name=broker,
+        status=LoadStatus.PAID,
+        invoiced_at=invoiced_at,
+        paid_at=date.fromordinal(invoiced_on.toordinal() + days),
+        amount_paid=1000,
+    )
 
 
-def test_expenses_and_profit_in_the_same_windows_as_revenue():
-    loads = [delivered(date(2026, 10, 2), rate=3000, miles=900, empty=100), delivered(date(2026, 9, 10), rate=2000)]
-    expenses = [
-        expense(date(2026, 10, 3), 600),
-        expense(date(2026, 10, 15), 400, ExpenseCategory.INSURANCE),
-        expense(date(2026, 10, 18), 200),
-        expense(date(2026, 9, 12), 500),  # inside Sep 1-20: the previous period
-        expense(date(2026, 9, 28), 9999),  # after Sep 20: not comparable
+def test_broker_days_to_pay_is_the_median_of_its_latest_payments():
+    loads = [paid_after(date(2026, 7, 1), 60)]  # paid Aug 30, before all the others
+    loads += [paid_after(date(2026, 9, day), days) for day, days in [(2, 15), (3, 18), (4, 14), (5, 20), (6, 16)]]
+
+    # The oldest payment (60 days) is outside the latest five: 15, 18, 14, 20, 16
+    assert broker_days_to_pay(loads) == {"acmelogistics": 16}
+
+
+def test_broker_days_to_pay_needs_three_payments_and_groups_spellings():
+    loads = [
+        paid_after(date(2026, 9, 1), 10, "TQL"),
+        paid_after(date(2026, 9, 2), 12, "TQL, Inc."),
+        paid_after(date(2026, 9, 3), 30, "Echo"),
+        paid_after(date(2026, 9, 4), 31, "Echo"),
     ]
+    assert broker_days_to_pay(loads) == {}
 
-    a = build_analytics(loads, "month", TODAY, expenses)
-
-    assert a["current"].expenses == 1200
-    assert a["current"].profit == 1800
-    assert a["current"].profit_per_mile == pytest.approx(1800 / 1000)  # empty miles count
-    assert a["changes"]["expenses"] == pytest.approx(140.0)  # 500 -> 1200
-    assert a["changes"]["profit"] == pytest.approx((1800 - 1500) / 1500 * 100)
-    assert [(c["category"], c["amount"], c["percent"]) for c in a["expense_categories"]] == [
-        (ExpenseCategory.FUEL, 800, 67),
-        (ExpenseCategory.INSURANCE, 400, 33),
-    ]
-    assert a["tracks_expenses"]
+    loads.append(paid_after(date(2026, 9, 5), 14, "tql inc"))
+    assert broker_days_to_pay(loads) == {"tql": 12}
 
 
-def test_a_loss_turning_into_a_profit_reads_as_a_rise():
-    assert percent_change(50, -100) == pytest.approx(150.0)
-    assert percent_change(-50, 100) == pytest.approx(-150.0)
+def test_top_brokers_show_how_fast_they_pay():
+    loads = [paid_after(date(2026, 10, day), 9) for day in (1, 2, 3)]
+    loads = [load.model_copy(update={"actual_delivery_date": date(2026, 10, 1)}) for load in loads]
 
+    (broker,) = build_analytics(loads, "month", TODAY)["brokers"]
 
-def test_without_expenses_profit_is_not_shown():
-    a = build_analytics([delivered(date(2026, 10, 2))], "month", TODAY)
-
-    assert not a["tracks_expenses"]
-    assert a["current"].profit == a["current"].revenue
+    assert broker["days_to_pay"] == 9
